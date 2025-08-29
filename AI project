@@ -1,0 +1,139 @@
+# Hand Sign Recognition using MediaPipe + SVM
+# Author: Your Name
+# Run this file step by step:
+#   1. Collect data for each class
+#   2. Train the classifier
+#   3. Run real-time recognition
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from sklearn.svm import SVC
+from sklearn.model_selection import train_test_split
+from joblib import dump, load
+import os
+
+# ----------------- Landmark Normalization -----------------
+def normalize_landmarks(landmarks):
+    """
+    Normalize hand landmarks: translate wrist to origin and scale by palm size.
+    """
+    pts = np.array(landmarks)[:, :3]
+    origin = pts[0]
+    pts -= origin
+    scale = np.linalg.norm(pts[9])  # wrist -> middle finger MCP
+    if scale < 1e-6: scale = 1.0
+    pts /= scale
+    return pts.flatten()
+
+# ----------------- Data Collection -----------------
+def collect_samples(label, seconds=20, save_dir="dataset"):
+    """
+    Collect data samples for a given label using webcam.
+    Press ESC to stop early.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    save_path = os.path.join(save_dir, f"{label}.npz")
+
+    cap = cv2.VideoCapture(0)
+    mp_hands = mp.solutions.hands.Hands(static_image_mode=False, max_num_hands=1)
+
+    X, y = [], []
+    end = cv2.getTickCount() + seconds * cv2.getTickFrequency()
+
+    print(f"[INFO] Collecting samples for label '{label}'...")
+
+    while cv2.getTickCount() < end:
+        ret, frame = cap.read()
+        if not ret: break
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        res = mp_hands.process(rgb)
+        if res.multi_hand_landmarks:
+            lm = res.multi_hand_landmarks[0]
+            landmarks = [(p.x, p.y, p.z) for p in lm.landmark]
+            feat = normalize_landmarks(landmarks)
+            X.append(feat)
+            y.append(label)
+        cv2.putText(frame, f"Collecting: {label}", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        cv2.imshow("Collect", frame)
+        if cv2.waitKey(1) & 0xFF == 27: break  # ESC to stop
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+    np.savez(save_path, X=np.array(X), y=np.array(y))
+    print(f"[INFO] Saved {len(X)} samples to {save_path}")
+
+# ----------------- Training -----------------
+def train_model(data_dir="dataset", model_path="hand_svm.joblib"):
+    """
+    Train an SVM classifier on collected data.
+    """
+    X, y = [], []
+    for file in os.listdir(data_dir):
+        if file.endswith(".npz"):
+            data = np.load(os.path.join(data_dir, file))
+            X.append(data["X"])
+            y.append(data["y"])
+    X = np.vstack(X)
+    y = np.concatenate(y)
+
+    Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+    clf = SVC(kernel="rbf", probability=True, C=10, gamma="scale")
+    clf.fit(Xtr, ytr)
+
+    acc = clf.score(Xte, yte)
+    print(f"[INFO] Test accuracy: {acc:.2f}")
+
+    dump(clf, model_path)
+    print(f"[INFO] Model saved to {model_path}")
+
+# ----------------- Real-time Inference -----------------
+def run_realtime(model_path="hand_svm.joblib"):
+    """
+    Run real-time hand sign recognition using webcam.
+    """
+    clf = load(model_path)
+    cap = cv2.VideoCapture(0)
+    mp_hands = mp.solutions.hands.Hands(static_image_mode=False, max_num_hands=1)
+
+    print("[INFO] Starting real-time recognition. Press ESC to quit.")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret: break
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        res = mp_hands.process(rgb)
+
+        label = "—"
+        conf = 0.0
+        if res.multi_hand_landmarks:
+            lm = res.multi_hand_landmarks[0]
+            landmarks = [(p.x, p.y, p.z) for p in lm.landmark]
+            feat = normalize_landmarks(landmarks).reshape(1, -1)
+            probs = clf.predict_proba(feat)[0]
+            idx = np.argmax(probs)
+            label = clf.classes_[idx]
+            conf = probs[idx]
+
+        cv2.putText(frame, f"{label} ({conf:.2f})", (10, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+        cv2.imshow("Hand Sign Recognition", frame)
+
+        if cv2.waitKey(1) & 0xFF == 27: break  # ESC to stop
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+# ----------------- Example Usage -----------------
+if _name_ == "_main_":
+    # Step 1: Collect data for different classes (run multiple times with different labels)
+    # collect_samples("A", seconds=20)
+    # collect_samples("B", seconds=20)
+
+    # Step 2: Train the model after collecting data
+    # train_model()
+
+    # Step 3: Run real-time recognition
+    run_realtime()
